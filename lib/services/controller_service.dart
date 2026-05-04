@@ -2,7 +2,7 @@ import 'dart:async';
 import 'package:gamepads/gamepads.dart';
 import 'package:flutter/foundation.dart';
 
-enum AppState { navigation, inspection, inspectionForce, view, readCurrent, toggleYolo }
+enum AppState { navigation, inspection, inspectionForce, view, readCurrent, toggleYolo, switchCamera }
 
 class ControllerService {
   static final ControllerService _instance = ControllerService._internal();
@@ -24,6 +24,7 @@ class ControllerService {
 
   Timer? _aButtonTimer;
   bool _aButtonHandled = false;
+  bool _ltPressed = false;
 
   void _handleEvent(GamepadEvent event) {
     debugPrint("GamepadEvent: type=${event.type}, key=${event.key}, value=${event.value}");
@@ -49,12 +50,21 @@ class ControllerService {
           _transitionTo(AppState.readCurrent);
         } else if (event.key == 'button-1' || event.key == 'KEYCODE_BUTTON_B' || event.key == 'b') {
           _stateController.add(AppState.toggleYolo);
+        } else if (event.key == 'button-6' || event.key == 'KEYCODE_BUTTON_L2' || event.key == 'l2') {
+          _stateController.add(AppState.switchCamera);
         }
       }
     } else if (event.type == KeyType.analog) {
       if (event.key == 'axis-0' || event.key == 'axis-1' || event.key == 'AXIS_X' || event.key == 'AXIS_Y') {
         if (event.value > 0.5 || event.value < -0.5) {
           _transitionTo(AppState.navigation);
+        }
+      } else if (event.key == 'axis-17' || event.key == 'axis-23' || event.key == 'AXIS_LTRIGGER' || event.key == 'AXIS_BRAKE' || event.key == 'axis-4') {
+        if (event.value > 0.5 && !_ltPressed) {
+          _ltPressed = true;
+          _stateController.add(AppState.switchCamera);
+        } else if (event.value < 0.2) {
+          _ltPressed = false;
         }
       }
     }

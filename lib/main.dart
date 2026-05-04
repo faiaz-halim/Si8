@@ -17,9 +17,6 @@ Future<void> main() async {
   
   await SystemChrome.setPreferredOrientations([
     DeviceOrientation.portraitUp,
-    DeviceOrientation.portraitDown,
-    DeviceOrientation.landscapeLeft,
-    DeviceOrientation.landscapeRight,
   ]);
   
   SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
@@ -29,7 +26,11 @@ Future<void> main() async {
   ));
 
   try {
-    cameras = await availableCameras();
+    final allCameras = await availableCameras();
+    cameras = allCameras.where((c) => c.lensDirection == CameraLensDirection.back).toList();
+    if (cameras.length > 2) {
+      cameras = cameras.sublist(0, 2); // Restrict to Main and Ultrawide only
+    }
   } on CameraException catch (e) {
     debugPrint('Error getting cameras: ${e.code}, ${e.description}');
   }
@@ -84,6 +85,8 @@ class _BlackScreenUIState extends State<BlackScreenUI> {
   // Last captured frame for VLM snapshot
   CameraImage? _lastFrame;
 
+  int _currentCameraIndex = 0;
+
   @override
   void initState() {
     super.initState();
@@ -94,6 +97,18 @@ class _BlackScreenUIState extends State<BlackScreenUI> {
         setState(() {
           _currentOrientation = orientation;
         });
+        
+        // Force the OS window to rotate to match the physical sensor, ignoring OS auto-rotate lock.
+        // This ensures external displays (like mirroring) show landscape correctly.
+        if (orientation == NativeDeviceOrientation.landscapeLeft) {
+          SystemChrome.setPreferredOrientations([DeviceOrientation.landscapeLeft]);
+        } else if (orientation == NativeDeviceOrientation.landscapeRight) {
+          SystemChrome.setPreferredOrientations([DeviceOrientation.landscapeRight]);
+        } else if (orientation == NativeDeviceOrientation.portraitDown) {
+          SystemChrome.setPreferredOrientations([DeviceOrientation.portraitDown]);
+        } else {
+          SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
+        }
       }
     });
   }
@@ -101,7 +116,7 @@ class _BlackScreenUIState extends State<BlackScreenUI> {
   Future<void> _initializeCamera() async {
     if (cameras.isEmpty) return;
 
-    final camera = cameras.first;
+    final camera = cameras[_currentCameraIndex];
     _cameraController = CameraController(
       camera,
       ResolutionPreset.veryHigh,
@@ -163,8 +178,51 @@ class _BlackScreenUIState extends State<BlackScreenUI> {
         _readCurrentObjects();
       } else if (state == AppState.toggleYolo) {
         _toggleYolo();
+      } else if (state == AppState.switchCamera) {
+        _switchCamera();
       }
     });
+  }
+
+  bool _isSwitchingCamera = false;
+
+  Future<void> _switchCamera() async {
+    if (cameras.isEmpty || cameras.length == 1 || _isSwitchingCamera) return;
+    
+    if (_yoloEnabled) {
+      debugPrint("Switching camera blocked: YOLO is enabled.");
+      TTSService().speak("Please turn off realtime detection to switch cameras.");
+      return;
+    }
+
+    _isSwitchingCamera = true;
+    debugPrint("Switching camera...");
+    HapticService().successVibrate();
+    
+    _currentCameraIndex = (_currentCameraIndex + 1) % cameras.length;
+    
+    String cameraName = _currentCameraIndex == 0 ? "Main camera" : "Ultrawide camera";
+    TTSService().speak(cameraName);
+    
+    final oldController = _cameraController;
+    if (mounted) {
+      setState(() {
+        _cameraController = null; // Remove from UI immediately to prevent red flicker
+      });
+    }
+
+    try {
+      if (oldController != null && oldController.value.isStreamingImages) {
+        await oldController.stopImageStream();
+      }
+      await oldController?.dispose();
+    } catch (e) {
+      debugPrint("Error disposing camera: $e");
+    }
+    
+    await _initializeCamera();
+    
+    _isSwitchingCamera = false;
   }
 
   void _toggleYolo() {
@@ -194,12 +252,10 @@ class _BlackScreenUIState extends State<BlackScreenUI> {
     HapticService().successVibrate();
     
     if (_currentDetections.isNotEmpty) {
-      double renderWidth = 1080.0;
-      if (_currentOrientation == NativeDeviceOrientation.landscapeLeft || _currentOrientation == NativeDeviceOrientation.landscapeRight) {
-        renderWidth = _cameraController?.value.previewSize?.width ?? 1920.0;
-      } else {
-        renderWidth = _cameraController?.value.previewSize?.height ?? 1080.0;
-      }
+      // In iOS/Android, MediaQuery orientation handles the true display dimension logic
+      // Since we don't have BuildContext here easily, we rely on _currentOrientation
+      final bool isLandscape = _currentOrientation == NativeDeviceOrientation.landscapeLeft || _currentOrientation == NativeDeviceOrientation.landscapeRight;
+      double renderWidth = isLandscape ? (_cameraController?.value.previewSize?.width ?? 1920.0) : (_cameraController?.value.previewSize?.height ?? 1080.0);
       
       List<String> descriptions = [];
       for (var d in _currentDetections) {
@@ -272,7 +328,16 @@ class _BlackScreenUIState extends State<BlackScreenUI> {
     
     if (frameSnapshot != null) {
       tts.speak("Analyzing."); // intentionally not awaited so inference starts immediately
-      final result = await VlmService().analyzeFrame(frameSnapshot, tts);
+      int rotation = 90;
+      if (_currentOrientation == NativeDeviceOrientation.landscapeLeft) {
+        rotation = 0;
+      } else if (_currentOrientation == NativeDeviceOrientation.landscapeRight) {
+        rotation = 180;
+      } else if (_currentOrientation == NativeDeviceOrientation.portraitDown) {
+        rotation = 270;
+      }
+      
+      final result = await VlmService().analyzeFrame(frameSnapshot, rotation, tts);
       if (result == 'Cancelled') {
         debugPrint("Inspection was cancelled, aborting resume logic");
         return; // Let the new force-call handle the resume logic
@@ -331,7 +396,7 @@ class _BlackScreenUIState extends State<BlackScreenUI> {
   Widget build(BuildContext context) {
     Widget content;
     if (_isViewMode && _cameraController != null && _cameraController!.value.isInitialized) {
-      content = _buildViewMode();
+      content = _buildViewMode(context);
     } else {
       content = _buildBlackScreen();
     }
@@ -369,7 +434,8 @@ class _BlackScreenUIState extends State<BlackScreenUI> {
     );
   }
 
-  Widget _buildViewMode() {
+
+  Widget _buildViewMode(BuildContext context) {
     debugPrint("Building view mode - camera initialized: ${_cameraController?.value.isInitialized}");
     debugPrint("Preview size: ${_cameraController?.value.previewSize}");
     
@@ -386,79 +452,83 @@ class _BlackScreenUIState extends State<BlackScreenUI> {
       );
     }
 
+    final bool isLandscape = MediaQuery.of(context).orientation == Orientation.landscape;
+
     return Scaffold(
       backgroundColor: Colors.black,
       body: Stack(
         children: [
-          SizedBox.expand(
-            child: CameraPreview(_cameraController!),
-          ),
-          
-          CustomPaint(
-            size: Size.infinite,
-            painter: DetectionsPainter(
-              detections: _currentDetections,
-              imageWidth: _cameraController!.value.previewSize?.height ?? 640,
-              imageHeight: _cameraController!.value.previewSize?.width ?? 480,
-              orientation: _currentOrientation,
+          Center(
+            child: CameraPreview(
+              _cameraController!,
+              child: CustomPaint(
+                painter: DetectionsPainter(
+                  detections: _currentDetections,
+                  imageWidth: isLandscape ? (_cameraController!.value.previewSize?.width ?? 1920) : (_cameraController!.value.previewSize?.height ?? 1080),
+                  imageHeight: isLandscape ? (_cameraController!.value.previewSize?.height ?? 1080) : (_cameraController!.value.previewSize?.width ?? 1920),
+                  orientation: _currentOrientation,
+                ),
+              ),
             ),
           ),
               
-              Positioned(
-                top: 40,
-                left: 10,
-                right: 10,
-                child: Container(
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: Colors.black54,
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text(
-                        "VIEW MODE - Tap FAB or Y to exit",
-                        style: TextStyle(
-                          color: Colors.green,
-                          fontSize: 16,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        "Objects: ${_currentDetections.length}",
-                        style: const TextStyle(color: Colors.white, fontSize: 14),
-                      ),
-                      if (_currentDetections.isNotEmpty)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 4),
-                          child: Wrap(
-                            spacing: 8,
-                            children: _currentDetections
-                                .take(5)
-                                .map((d) => Text(
-                                      "${d.className} (${(d.confidence*100).toInt()}%)",
-                                      style: const TextStyle(
-                                        color: Colors.cyan,
-                                        fontSize: 12,
-                                      ),
-                                    ))
-                                .toList(),
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
+          Positioned(
+            top: 40,
+            left: 10,
+            right: 10,
+            child: Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: Colors.black54,
+                borderRadius: BorderRadius.circular(8),
               ),
-            ],
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text(
+                    "VIEW MODE - Tap FAB or Y to exit",
+                    style: TextStyle(
+                      color: Colors.green,
+                      fontSize: 16,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    "Objects: ${_currentDetections.length}",
+                    style: const TextStyle(color: Colors.white, fontSize: 14),
+                  ),
+                  if (_currentDetections.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Wrap(
+                        spacing: 8,
+                        children: _currentDetections
+                            .take(5)
+                            .map((d) => Text(
+                                  "${d.className} (${(d.confidence*100).toInt()}%)",
+                                  style: const TextStyle(
+                                    color: Colors.cyan,
+                                    fontSize: 12,
+                                  ),
+                                ))
+                            .toList(),
+                      ),
+                    ),
+                ],
+              ),
+            ),
           ),
+        ],
+      ),
       floatingActionButton: FloatingActionButton(
         onPressed: _toggleViewMode,
         child: const Icon(Icons.close),
       ),
     );
   }
+
 }
 
 class DetectionsPainter extends CustomPainter {
@@ -476,18 +546,9 @@ class DetectionsPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    double scaleX, scaleY;
-    
-    // imageWidth is the raw camera width (e.g. 1920)
-    // imageHeight is the raw camera height (e.g. 1080)
-    if (orientation == NativeDeviceOrientation.landscapeLeft || orientation == NativeDeviceOrientation.landscapeRight) {
-      scaleX = size.width / imageWidth;
-      scaleY = size.height / imageHeight;
-    } else {
-      // Portrait
-      scaleX = size.width / imageHeight;
-      scaleY = size.height / imageWidth;
-    }
+    // We already passed the correct oriented image width and height
+    final scaleX = size.width / imageWidth;
+    final scaleY = size.height / imageHeight;
 
     for (final detection in detections) {
       final rect = Rect.fromLTWH(

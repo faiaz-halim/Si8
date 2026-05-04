@@ -40,6 +40,7 @@ class VlmService {
 
   Future<String> analyzeFrame(
     CameraImage image,
+    int rotationDegrees,
     TTSService ttsService,
   ) async {
     if (!_isInitialized || _isRunning) return 'Not ready';
@@ -47,7 +48,7 @@ class VlmService {
 
     try {
       final description = _hasLlmModel
-          ? await _runVlmInference(image)
+          ? await _runVlmInference(image, rotationDegrees)
           : "VLM model not found on device.";
 
       if (!_isRunning) return 'Cancelled';
@@ -66,7 +67,7 @@ class VlmService {
     }
   }
 
-  Future<String> _runVlmInference(CameraImage cameraImage) async {
+  Future<String> _runVlmInference(CameraImage cameraImage, int rotationDegrees) async {
     final prompt = 'Describe what is directly in front of the user in one short sentence.';
 
     try {
@@ -81,6 +82,7 @@ class VlmService {
         cameraImage.planes.map((p) => p.bytesPerPixel ?? 1).toList(),
         cameraImage.width,
         cameraImage.height,
+        rotationDegrees,
         tempDir.path,
       ));
       
@@ -113,9 +115,10 @@ class _ImageConversionData {
   final List<int> bytesPerPixel;
   final int width;
   final int height;
+  final int rotationDegrees;
   final String tempDirPath;
 
-  _ImageConversionData(this.planeBytes, this.bytesPerRow, this.bytesPerPixel, this.width, this.height, this.tempDirPath);
+  _ImageConversionData(this.planeBytes, this.bytesPerRow, this.bytesPerPixel, this.width, this.height, this.rotationDegrees, this.tempDirPath);
 }
 
 Future<String?> _convertAndSaveImage(_ImageConversionData data) async {
@@ -151,7 +154,11 @@ Future<String?> _convertAndSaveImage(_ImageConversionData data) async {
       }
     }
 
-    final rotatedImage = img.copyRotate(rgbImage, angle: 90);
+    img.Image rotatedImage = rgbImage;
+    if (data.rotationDegrees != 0) {
+      rotatedImage = img.copyRotate(rgbImage, angle: data.rotationDegrees);
+    }
+    
     final resizedImage = img.copyResize(rotatedImage, width: 512);
     final jpegBytes = img.encodeJpg(resizedImage, quality: 70);
 

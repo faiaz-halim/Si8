@@ -109,31 +109,37 @@ class VisionService {
 
         // Let's use 0.25 confidence threshold
         if (confidence > 0.25 && classIdx >= 0 && classIdx < classLabels.length) {
-          // Ultralytics TFLite NMS output is already normalized to [0, 1] relative to the 640x640 crop.
+          // x1, y1, x2, y2 are 0-1 relative to 640x640 crop. Convert to pixel scale within crop.
+          double cx = (x1 + x2) / 2 * 640;
+          double cy = (y1 + y2) / 2 * 640;
+          double w = (x2 - x1) * 640;
+          double h = (y2 - y1) * 640;
+
           double renderWidth = (data.rotationDegrees == 90 || data.rotationDegrees == 270) ? image.height.toDouble() : image.width.toDouble();
           double renderHeight = (data.rotationDegrees == 90 || data.rotationDegrees == 270) ? image.width.toDouble() : image.height.toDouble();
 
           double cropLeft = (renderWidth - 640) / 2;
           double cropTop = (renderHeight - 640) / 2;
 
-          double x = cropLeft + x1 * 640; 
-          double y = cropTop + y1 * 640;
-          double width = (x2 - x1) * 640;
-          double height = (y2 - y1) * 640;
+          // Abs coords in the rotated image YOLO received
+          double finalX = cropLeft + (cx - w / 2);
+          double finalY = cropTop + (cy - h / 2);
+          double finalW = w;
+          double finalH = h;
 
           results.add(DetectionResult(
             className: classLabels[classIdx],
-            x: x,
-            y: y,
-            width: width,
-            height: height,
+            x: finalX,
+            y: finalY,
+            width: finalW,
+            height: finalH,
             confidence: confidence,
           ));
         }
       }
 
       if (maxConf > 0.05) {
-        debugPrint("Best detection: conf=$maxConf, class=${bestBox[5]}, box=[${bestBox[0]}, ${bestBox[1]}, ${bestBox[2]}, ${bestBox[3]}]");
+        debugPrint("Best detection: conf=$maxConf, class=${bestBox[5]}");
       }
 
       double renderWidth = (data.rotationDegrees == 90 || data.rotationDegrees == 270) ? image.height.toDouble() : image.width.toDouble();
